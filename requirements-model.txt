@@ -1,0 +1,7 @@
+# Fine-tuned function-calling model server (server.py).
+# Heavy — only needed where the model actually runs (locally, or on Modal/GPU).
+fastapi==0.139.0
+uvicorn[standard]==0.51.0
+pydantic==2.13.4
+transformers==5.13.0
+torch==2.13.0

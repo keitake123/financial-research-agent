@@ -1,0 +1,19 @@
+# Render blueprint for the agent API (agent.py + api.py + tools.py).
+# The heavy model server is NOT here — it runs on Modal (see modal_app.py); this service
+# just calls it over HTTP via MODEL_SERVER_URL.
+services:
+  - type: web
+    name: fin-agent-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false          # set in the Render dashboard (secret)
+      - key: FINNHUB_API_KEY
+        sync: false
+      - key: MODEL_SERVER_URL
+        sync: false          # your Modal endpoint, e.g. https://...modal.run
+      - key: FRONTEND_ORIGIN
+        sync: false          # your Vercel URL, to lock down CORS in prod

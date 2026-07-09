@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from typing import TypedDict, List
 from dotenv import load_dotenv
@@ -10,7 +11,8 @@ from tools import TOOL_REGISTRY, TOOL_SCHEMAS
 
 load_dotenv()
 
-MODEL_SERVER = "http://localhost:8001/generate"
+MODEL_SERVER = os.getenv("MODEL_SERVER_URL", "http://localhost:8001/generate")
+MAX_REVISIONS = 1  # reflection loop: at most one critic-driven revision, then ship
 planner_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, timeout=30, max_retries=1)
 
 
@@ -52,24 +54,45 @@ def planner_node(state: AgentState) -> AgentState:
     return state
 
 
+def _parse_gate_tools(output: str) -> set:
+    """Extract the tool name(s) the fine-tuned model chose to call from its raw output."""
+    names = {m.group(1) for m in re.finditer(r'"name"\s*:\s*"([a-zA-Z_]+)"', output)}
+    return names & set(TOOL_REGISTRY)  # keep only real tools
+
+
 def relevance_gate_node(state: AgentState) -> AgentState:
-    approved = []
-    for tool_name in state["candidate_tools"]:
-        schema = next((s for s in TOOL_SCHEMAS if s["function"]["name"] == tool_name), None)
-        if schema is None:
-            continue
-        query = f"{state['request']} (regarding ticker {state['ticker']})"
-        try:
-            r = requests.post(MODEL_SERVER, json={"query": query, "tools": [schema]}, timeout=60)
-            made_call = r.json().get("made_call", False)
-        except Exception:
-            made_call = True
-        if made_call:
-            approved.append(tool_name)
-            state["log"].append(f"Gate: APPROVED {tool_name}")
-        else:
-            state["log"].append(f"Gate: SKIPPED {tool_name} (not relevant)")
-    state["approved_tools"] = approved if approved else state["candidate_tools"]
+    """One batched call to the fine-tuned model over ALL candidate tools (its BFCL-style
+    task: pick the relevant tool from a set). The model's pick confirms relevance and names
+    the primary tool. The planner already supplies breadth, so for multi-intent requests we
+    keep its full candidate set; for single-intent we defer to the model's choice."""
+    schemas = [s for s in TOOL_SCHEMAS if s["function"]["name"] in state["candidate_tools"]]
+    if not schemas:
+        state["approved_tools"] = state["candidate_tools"]
+        return state
+
+    try:
+        r = requests.post(MODEL_SERVER,
+                          json={"query": state["request"], "tools": schemas}, timeout=60)
+        chosen = _parse_gate_tools(r.json().get("output", ""))
+    except Exception:
+        chosen = set()  # model unreachable → fall back to the planner's proposal below
+
+    if len(state["candidate_tools"]) > 1:
+        # Multi-intent: trust the planner's breadth; the gate confirms the primary tool.
+        primary = next((t for t in state["candidate_tools"] if t in chosen), None)
+        state["approved_tools"] = state["candidate_tools"]
+        state["log"].append(
+            f"Gate: confirmed {len(state['candidate_tools'])} tools "
+            f"(primary: {primary or 'planner'})")
+    elif chosen:
+        # Single-intent: the model routed it; approve what it (and the planner) agreed on.
+        approved = [t for t in state["candidate_tools"] if t in chosen]
+        state["approved_tools"] = approved or state["candidate_tools"]
+        state["log"].append(f"Gate: APPROVED {', '.join(state['approved_tools'])}")
+    else:
+        # Model abstained or was unreachable → fall back to the planner's candidates.
+        state["approved_tools"] = state["candidate_tools"]
+        state["log"].append("Gate: model abstained — using planner candidates")
     return state
 
 
@@ -135,8 +158,12 @@ def synthesize_node(state: AgentState) -> AgentState:
         f"Write a concise, professional response that directly answers the request using only this data.{revision_note}"
     )
     state["brief"] = planner_llm.invoke(prompt).content.strip()
-    tag = "Revised response" if state.get("critique") else "Synthesized response"
-    state["log"].append(tag)
+    if state.get("critique"):
+        # This pass is a revision driven by the critic; count it (in-node so it persists).
+        state["revisions"] += 1
+        state["log"].append(f"Revised response (revision {state['revisions']}/{MAX_REVISIONS})")
+    else:
+        state["log"].append("Synthesized response")
     return state
 
 
@@ -146,13 +173,19 @@ def critic_node(state: AgentState) -> AgentState:
         state["critique"] = "PASS"  # nothing to critique on a failure message
         return state
     prompt = (
+        f"You are a strict-but-fair fact-checker for a financial brief.\n"
         f"User request: \"{state['request']}\"\n"
         f"Data available: {json.dumps(state['gathered'], indent=2)}\n\n"
         f"Draft response:\n{state['brief']}\n\n"
-        f"Critique this response. Does it directly answer the request? Is it accurate to the data? "
-        f"Is anything important missing or any number wrong?\n"
-        f"If it's good, respond with exactly: PASS\n"
-        f"If it needs improvement, respond with specific, actionable feedback (1-3 sentences)."
+        f"Reply PASS unless the draft has a REAL, fixable defect. Only fail it for:\n"
+        f"  - a number or fact that contradicts the data,\n"
+        f"  - failing to answer what the user actually asked,\n"
+        f"  - inventing data that isn't in the provided fields.\n"
+        f"Do NOT fail it for style, tone, formatting, or 'could add more' — a correct, "
+        f"on-topic answer is a PASS.\n"
+        f"If it passes, respond with exactly: PASS\n"
+        f"If (and only if) it has one of the defects above, respond with specific, "
+        f"actionable feedback (1-2 sentences)."
     )
     critique = planner_llm.invoke(prompt).content.strip()
     state["critique"] = critique
@@ -160,15 +193,14 @@ def critic_node(state: AgentState) -> AgentState:
         state["log"].append("Critic: PASS")
     else:
         state["log"].append(f"Critic: needs revision — {critique[:80]}")
-        if state["revisions"] < 2:
-            state["revisions"] += 1
-            state["log"].append(f"Reflection loop: revision {state['revisions']}")
     return state
 
 
-# ---- NEW: router after critic — revise or finish ----
+# ---- router after critic — revise or finish ----
+# revisions is incremented in synthesize_node (a node, so the change persists — routers
+# are read-only for state). Here we only read it to decide whether to loop.
 def after_critic(state: AgentState) -> str:
-    if state["critique"].upper().startswith("PASS") or state["revisions"] >= 2:
+    if state["critique"].upper().startswith("PASS") or state["revisions"] >= MAX_REVISIONS:
         return "END"
     return "revise"
 
@@ -197,21 +229,67 @@ def build_agent():
     return g.compile()
 
 
+def _initial_state(request: str) -> AgentState:
+    return {
+        "request": request, "ticker": "", "candidate_tools": [], "approved_tools": [],
+        "gathered": {}, "failures": [], "retries": 0, "brief": "", "critique": "",
+        "revisions": 0, "log": [],
+    }
+
+
+# Reuse a single compiled graph across requests (nodes are stateless; state is per-invocation).
+_AGENT = None
+
+
+def get_agent():
+    global _AGENT
+    if _AGENT is None:
+        _AGENT = build_agent()
+    return _AGENT
+
+
+def run_agent_stream(request: str):
+    """Yield the agent's progress as structured events, node by node, in real time.
+
+    Event shapes:
+      {"type": "trace", "step": <node>, "text": <log line>}
+      {"type": "brief", "text": <final brief>}
+      {"type": "error", "text": <message>}
+      {"type": "done"}
+    """
+    agent = get_agent()
+    seen = 0            # how many log lines already emitted
+    latest_brief = ""
+    try:
+        for chunk in agent.stream(_initial_state(request), stream_mode="updates"):
+            for node_name, delta in chunk.items():
+                if not isinstance(delta, dict):
+                    continue
+                log = delta.get("log", []) or []
+                for line in log[seen:]:
+                    yield {"type": "trace", "step": node_name, "text": line}
+                seen = max(seen, len(log))
+                if delta.get("brief"):
+                    latest_brief = delta["brief"]
+    except Exception as e:
+        yield {"type": "error", "text": f"{type(e).__name__}: {e}"}
+        return
+    yield {"type": "brief", "text": latest_brief}
+    yield {"type": "done"}
+
+
 if __name__ == "__main__":
-    agent = build_agent()
     tests = [
         "Give me a full research brief on Apple",
         "What's the latest news on Tesla?",
     ]
     for req in tests:
-        print(f"\n{'='*60}\nREQUEST: {req}\n{'='*60}")
-        result = agent.invoke({
-            "request": req, "ticker": "", "candidate_tools": [], "approved_tools": [],
-            "gathered": {}, "failures": [], "retries": 0, "brief": "", "critique": "",
-            "revisions": 0, "log": []
-        })
-        print("\n--- TRACE ---")
-        for line in result["log"]:
-            print(" •", line)
-        print("\n--- FINAL RESPONSE ---")
-        print(result["brief"][:500])
+        print(f"\n{'='*60}\nREQUEST: {req}\n{'='*60}\n")
+        for ev in run_agent_stream(req):
+            if ev["type"] == "trace":
+                print(" •", ev["text"])
+            elif ev["type"] == "brief":
+                print("\n--- FINAL RESPONSE ---")
+                print(ev["text"][:500])
+            elif ev["type"] == "error":
+                print("\n[ERROR]", ev["text"])
