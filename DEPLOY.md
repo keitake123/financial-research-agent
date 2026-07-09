@@ -1,15 +1,15 @@
 # Deployment guide
 
-Three independent tiers. Deploy them in this order — each later tier needs the URL of the one
-before it.
+This project is deployed as three tiers. The backend (model + API) runs on **Modal**
+(serverless, scales to zero); the frontend runs on **Vercel**.
 
 ```
-Model server (Modal, GPU)  ──►  Agent API (Render)  ──►  Frontend (Vercel)
-     modal_app.py                api.py               frontend/
+Model server (Modal, GPU)  ──►  Agent API (Modal, ASGI)  ──►  Frontend (Vercel)
+     modal_app.py                 modal_api.py  (api.py)        frontend/
 ```
 
-You'll need free accounts on **Modal**, **Render**, and **Vercel**, plus your existing
-OpenAI and Finnhub keys.
+You'll need free accounts on **Modal** and **Vercel**, plus your OpenAI and Finnhub keys in
+a local `.env` (see [.env.example](.env.example)).
 
 ---
 
@@ -21,65 +21,65 @@ modal token new                 # opens a browser to authenticate (one-time)
 modal deploy modal_app.py
 ```
 
-Modal prints a public URL like:
-
-```
-https://<workspace>--fin-agent-model-model-generate.modal.run
-```
-
+Modal prints a public URL like `https://<workspace>--fin-agent-model-model-generate.modal.run`.
 Test it:
 
 ```bash
-curl -X POST <that-url> \
-  -H "Content-Type: application/json" \
+curl -X POST <that-url> -H "Content-Type: application/json" \
   -d '{"query":"latest news on Tesla","tools":[{"type":"function","function":{"name":"recent_news","description":"Get recent news headlines.","parameters":{"type":"object","properties":{"ticker":{"type":"string"}},"required":["ticker"]}}}]}'
 # -> {"output":"{\"name\": \"recent_news\", ...}","made_call":true}
 ```
 
-Keep that URL — it's your `MODEL_SERVER_URL`.
+Warm calls are ~0.7s on a T4 GPU; the first call after idle pays a cold start (model load +
+GPU spin-up — weights are baked into the image, so it's not a re-download).
 
-> First call after idle pays a cold start (weights are baked into the image, so it's model
-> load + GPU spin-up, not a re-download). `scaledown_window=120` keeps it warm for 2 min.
+> If you redeploy the model to a different workspace, update `MODEL_SERVER_URL` in
+> [modal_api.py](modal_api.py) to match.
 
-## 2. Agent API → Render
+## 2. Agent API → Modal (ASGI app, streams SSE)
 
-1. Push this repo to GitHub (see below).
-2. In Render: **New → Blueprint**, point it at the repo. It reads [render.yaml](render.yaml).
-3. Set the secret env vars in the dashboard:
-   - `OPENAI_API_KEY`
-   - `FINNHUB_API_KEY`
-   - `MODEL_SERVER_URL` = the Modal URL from step 1
-   - `FRONTEND_ORIGIN` = your Vercel URL (fill in after step 3; until then CORS defaults to `*`)
-4. Deploy. Verify: `curl https://<your-api>.onrender.com/health`.
+```bash
+modal deploy modal_api.py       # reads OPENAI/FINNHUB keys from your local .env
+```
 
-> Render's free web service sleeps after inactivity; the first request wakes it (~30s). Fine
-> for a portfolio demo.
+- Keys are read from `.env` at deploy time and stored in Modal's **encrypted secret store** —
+  never written to the image or the repo.
+- Prints a public URL like `https://<workspace>--fin-agent-api-fastapi-app.modal.run`.
+- Verify: `curl <that-url>/health`, then hit `/research/stream?q=...` to see the SSE trace.
+
+> Alternative: a Render/Railway path is also provided ([render.yaml](render.yaml),
+> [Procfile](Procfile)) if you prefer a dedicated API host. Set `OPENAI_API_KEY`,
+> `FINNHUB_API_KEY`, and `MODEL_SERVER_URL` there.
 
 ## 3. Frontend → Vercel
 
-1. In Vercel: **Add New → Project**, import the repo, set **Root Directory = `frontend`**.
-   It auto-detects Vite ([frontend/vercel.json](frontend/vercel.json)).
-2. Add an env var: `VITE_API_URL` = your Render API URL from step 2.
-3. Deploy. Open the Vercel URL and run a query end-to-end.
-4. Go back to Render and set `FRONTEND_ORIGIN` to this Vercel URL to lock down CORS.
+The API URL is baked into [frontend/.env.production](frontend/.env.production), so there are
+**no env vars to set** — but two settings matter:
+
+1. **Add New → Project**, import the repo.
+2. **Root Directory = `frontend`** (click Edit → pick the folder). This is critical: if it
+   stays at the repo root, Vercel auto-detects **FastAPI** and tries `pip install`. Once the
+   root is `frontend`, the Application Preset flips to **Vite** — that's the signal you're set.
+3. Deploy. You'll get a URL like `financial-research-agent-<team>.vercel.app`.
+4. **Turn off the login wall.** Vercel enables *Deployment Protection → Vercel Authentication*
+   by default, which puts a Vercel login in front of the site. For a public demo:
+   **Project → Settings → Deployment Protection → Vercel Authentication → Off → Save.**
+
+If `MODEL_SERVER_URL` changes, update `frontend/.env.production` and redeploy so the new URL
+is rebuilt into the bundle.
 
 ## Pushing to GitHub
 
 ```bash
-git add -A && git commit -m "Streaming web app + deploy configs"
 gh repo create financial-research-agent --public --source=. --push
 ```
 
 `.env` is gitignored — your keys are never committed.
 
-## Final wiring recap
+## Live URLs (this deployment)
 
-| Tier | Env var it needs | Value |
-|------|------------------|-------|
-| Render API | `MODEL_SERVER_URL` | Modal URL |
-| Render API | `OPENAI_API_KEY`, `FINNHUB_API_KEY` | your keys |
-| Render API | `FRONTEND_ORIGIN` | Vercel URL |
-| Vercel frontend | `VITE_API_URL` | Render URL |
-
-Once all three are up, add the live Vercel URL + a screen-recording GIF to the top of the
-[README](README.md).
+| Tier | URL |
+|------|-----|
+| Frontend | https://financial-research-agent-keitake123s-projects.vercel.app |
+| Agent API | https://keitake123--fin-agent-api-fastapi-app.modal.run |
+| Model server | https://keitake123--fin-agent-model-model-generate.modal.run |

@@ -10,7 +10,13 @@ LangGraph, served over FastAPI + Server-Sent Events, with a React frontend.
 > the author in a separate study (SFT / GRPO / DPO for function calling, evaluated on BFCL).
 > This project is the applied showcase of that model. → **[companion study](https://github.com/keitake123/llama-function-calling-study)**
 
-<!-- LIVE DEMO: add the deployed URL + a screen-recording GIF here after Phase 4 deploy. -->
+### ▶︎ [Live demo](https://financial-research-agent-keitake123s-projects.vercel.app)
+
+Type a request (or tap an example) and watch the agent reason step-by-step in real time.
+Fully self-hosted on serverless GPU — it scales to zero when idle, so the first request after
+a lull pays a short cold start.
+
+![The agent streaming its trace and rendering a research brief](docs/demo.png)
 
 ## What it looks like
 
