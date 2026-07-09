@@ -115,11 +115,15 @@ one tool at a time, which biases a function-calling model toward always calling.
 Three independently deployable tiers — full walkthrough in **[DEPLOY.md](DEPLOY.md)**:
 
 - **Model server** → [Modal](https://modal.com) serverless GPU ([modal_app.py](modal_app.py)):
-  scales to zero when idle, ~1s/call on GPU vs ~15s on CPU.
-- **Agent API** → Render / Railway ([render.yaml](render.yaml), [Procfile](Procfile)).
-- **Frontend** → Vercel ([frontend/vercel.json](frontend/vercel.json)).
+  scales to zero when idle, **~0.7s/call warm** on a T4 GPU vs ~15s on CPU.
+- **Agent API** → Modal ASGI app ([modal_api.py](modal_api.py)), streaming SSE; keys held in
+  Modal's encrypted secret store. (A Render/Railway path is also included —
+  [render.yaml](render.yaml), [Procfile](Procfile) — if you prefer a separate API host.)
+- **Frontend** → Vercel ([frontend/vercel.json](frontend/vercel.json)); the API URL is baked
+  in via `frontend/.env.production`.
 
-Config files are ready; deploying just needs the accounts wired up per DEPLOY.md.
+Both backend tiers are self-hosted on Modal and scale to zero, so the demo costs nothing while
+idle.
 
 ## Tech stack
 
