@@ -8,12 +8,30 @@ from langgraph.graph import StateGraph, END
 from langchain_openai import ChatOpenAI
 
 from tools import TOOL_REGISTRY, TOOL_SCHEMAS
+import mcp_client
 
 load_dotenv()
 
 MODEL_SERVER = os.getenv("MODEL_SERVER_URL", "http://localhost:8001/generate")
 MAX_REVISIONS = 1  # reflection loop: at most one critic-driven revision, then ship
+USE_MCP = os.getenv("USE_MCP") == "1"  # off: tools run via tools.py; on: via the MCP server
 planner_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, timeout=30, max_retries=1)
+
+# Tool schemas come from the MCP server when USE_MCP, else the local registry (fetched once).
+_MCP_SCHEMAS = None
+
+
+def tool_schemas():
+    global _MCP_SCHEMAS
+    if not USE_MCP:
+        return TOOL_SCHEMAS
+    if _MCP_SCHEMAS is None:
+        _MCP_SCHEMAS = mcp_client.list_tool_schemas()
+    return _MCP_SCHEMAS
+
+
+def _valid_tool_names() -> set:
+    return {s["function"]["name"] for s in tool_schemas()}
 
 
 class AgentState(TypedDict):
@@ -31,7 +49,7 @@ class AgentState(TypedDict):
 
 
 def planner_node(state: AgentState) -> AgentState:
-    tools_desc = "\n".join(f"- {s['function']['name']}: {s['function']['description']}" for s in TOOL_SCHEMAS)
+    tools_desc = "\n".join(f"- {s['function']['name']}: {s['function']['description']}" for s in tool_schemas())
     prompt = (
         f"User request: \"{state['request']}\"\n\n"
         f"Available tools:\n{tools_desc}\n\n"
@@ -47,7 +65,7 @@ def planner_node(state: AgentState) -> AgentState:
         state["candidate_tools"] = parsed["candidate_tools"]
     except Exception:
         state["ticker"] = "UNKNOWN"
-        state["candidate_tools"] = [s["function"]["name"] for s in TOOL_SCHEMAS]
+        state["candidate_tools"] = [s["function"]["name"] for s in tool_schemas()]
     state["retries"] = state.get("retries", 0)
     state["revisions"] = state.get("revisions", 0)
     state["log"] = state.get("log", []) + [f"Planner: ticker={state['ticker']}, candidates={state['candidate_tools']}"]
@@ -57,7 +75,7 @@ def planner_node(state: AgentState) -> AgentState:
 def _parse_gate_tools(output: str) -> set:
     """Extract the tool name(s) the fine-tuned model chose to call from its raw output."""
     names = {m.group(1) for m in re.finditer(r'"name"\s*:\s*"([a-zA-Z_]+)"', output)}
-    return names & set(TOOL_REGISTRY)  # keep only real tools
+    return names & _valid_tool_names()  # keep only real tools
 
 
 def relevance_gate_node(state: AgentState) -> AgentState:
@@ -65,7 +83,7 @@ def relevance_gate_node(state: AgentState) -> AgentState:
     task: pick the relevant tool from a set). The model's pick confirms relevance and names
     the primary tool. The planner already supplies breadth, so for multi-intent requests we
     keep its full candidate set; for single-intent we defer to the model's choice."""
-    schemas = [s for s in TOOL_SCHEMAS if s["function"]["name"] in state["candidate_tools"]]
+    schemas = [s for s in tool_schemas() if s["function"]["name"] in state["candidate_tools"]]
     if not schemas:
         state["approved_tools"] = state["candidate_tools"]
         return state
@@ -101,10 +119,13 @@ def executor_node(state: AgentState) -> AgentState:
     failures = []
     to_run = [t for t in state["approved_tools"] if t not in gathered]
     for tool_name in to_run:
-        fn = TOOL_REGISTRY.get(tool_name)
-        if not fn:
-            continue
-        result = fn(state["ticker"])
+        if USE_MCP:
+            result = mcp_client.call_tool(tool_name, {"ticker": state["ticker"]})
+        else:
+            fn = TOOL_REGISTRY.get(tool_name)
+            if not fn:
+                continue
+            result = fn(state["ticker"])
         is_error = (isinstance(result, dict) and "error" in result) or \
                    (isinstance(result, list) and result and isinstance(result[0], dict) and "error" in result[0])
         if is_error:
