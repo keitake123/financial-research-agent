@@ -96,3 +96,30 @@ def test_error_is_emitted_as_event(monkeypatch):
     monkeypatch.setitem(agent.TOOL_REGISTRY, "recent_news", boom)
     events = _collect("What's the latest news on Tesla?")
     assert any(e["type"] == "error" for e in events)
+
+
+def test_executor_uses_mcp_when_enabled(monkeypatch):
+    # Flip the agent into MCP mode with the MCP client fully mocked (no network).
+    monkeypatch.setattr(agent, "USE_MCP", True)
+    monkeypatch.setattr(agent, "_MCP_SCHEMAS", None)
+    schemas = [{"type": "function", "function": {
+        "name": "recent_news", "description": "news",
+        "parameters": {"type": "object", "properties": {"ticker": {"type": "string"}},
+                       "required": ["ticker"]}}}]
+    monkeypatch.setattr(agent.mcp_client, "list_tool_schemas", lambda *a, **k: schemas)
+
+    calls = []
+
+    def fake_call_tool(name, arguments, *a, **k):
+        calls.append((name, arguments))
+        return [{"headline": "Tesla up 3%", "source": "Reuters"}]
+
+    monkeypatch.setattr(agent.mcp_client, "call_tool", fake_call_tool)
+    monkeypatch.setattr(agent, "planner_llm", FakeLLM(critic_reply="PASS"))
+    monkeypatch.setattr(agent.requests, "post", lambda *a, **k: FakeGateResp())
+
+    events = _collect("What's the latest news on Tesla?")
+    assert "brief" in [e["type"] for e in events]
+    assert "error" not in [e["type"] for e in events]
+    # Executor went through MCP (not tools.py), with the ticker the planner resolved.
+    assert calls == [("recent_news", {"ticker": "TSLA"})]
